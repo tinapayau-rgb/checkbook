@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Checkbook Reconciliation</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <style>
+    body { font-family: Arial, sans-serif; padding: 20px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 20px; }
+    th, td { border: 1px solid #ccc; padding: 8px; text-align: center; }
+    th { background: #f4f4f4; }
+    .balances { margin-top: 20px; font-size: 1.1em; }
+    input, button, select { padding: 5px; margin: 5px; }
+    .toggle-checkbox { width:18px; height:18px; cursor:pointer; }
+    .cleared-row { background: #e8f5e9; }
+    .uncleared-row { background: #ffebee; }
+    .delete-btn { background: transparent; color: black; border: none; border-radius: 4px; padding: 3px 6px; cursor: pointer; }
+    .print-btn { background: #2196F3; color: white; border: none; border-radius: 4px; padding: 6px 12px; cursor: pointer; margin-top: 15px; }
+    .muted { color:#666; }
+    #controls { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  </style>
+</head>
+<body>
+  <h1>Checkbook Reconciliation — <span id="acct-display"></span></h1>
+
+  <div id="controls">
+    <label><strong>Account Number:</strong></label>
+    <input type="text" id="account-number" oninput="saveAccountNumber()" placeholder="Enter account number" style="font-size:1.0em; padding:5px;">
+
+    <label><strong>Starting Balance: $</strong></label>
+    <input type="number" id="starting-balance" step="0.01" value="1000">
+    <button onclick="updateBalances()">Update Balance</button>
+
+    <button class="print-btn" onclick="window.print()">Print</button>
+
+    <button onclick="exportData()">Export (Download Backup)</button>
+
+    <label style="display:inline-flex;align-items:center;gap:6px;">
+      <input type="checkbox" id="import-merge"> Merge on Import
+    </label>
+    <button onclick="document.getElementById('import-file').click()">Import (Upload Backup)</button>
+    <input type="file" id="import-file" accept="application/json" style="display:none" onchange="handleImport(event)">
+  </div>
+
+  <form id="transaction-form">
+    <input type="date" id="date" required>
+    <select id="type">
+      <option value="check">Check</option>
+      <option value="deposit">Deposit</option>
+      <option value="withdrawal">Withdrawal OTC</option>
+    </select>
+    <input type="text" id="desc" placeholder="Description (e.g. Check 001, Payroll Deposit)" required>
+    <input type="number" id="amount" placeholder="Amount" step="0.01" required>
+    <button type="submit">Add Transaction</button>
+  </form>
+
+  <table id="transactions">
+    <thead>
+      <tr>
+        <th>Cleared</th>
+        <th>Date</th>
+        <th>Type</th>
+        <th>Description</th>
+        <th>Debit</th>
+        <th>Credit</th>
+        <th>Delete</th>
+        <th>Running Balance</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+
+  <div class="balances">
+    <p><strong>Notebook Balance:</strong> $<span id="checkbook-balance">0.00</span></p>
+    <p><strong>Passbook Balance (only cleared):</strong> $<span id="passbook-balance">0.00</span></p>
+    <p><strong>Total Uncleared Checks:</strong> $<span id="uncleared-total">0.00</span></p>
+  </div>
+
+  <table id="uncleared-checks" class="uncleared-table">
+    <thead>
+      <tr>
+        <th>Description</th>
+        <th>Debit</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+
+  <script>
+    // Data
+    let transactions = [];
+
+    // Elements
+    const form = document.getElementById('transaction-form');
+    const tbody = document.querySelector('#transactions tbody');
+    const unclearedTbody = document.querySelector('#uncleared-checks tbody');
+    const checkbookBalanceEl = document.getElementById('checkbook-balance');
+    const passbookBalanceEl = document.getElementById('passbook-balance');
+    const unclearedTotalEl = document.getElementById('uncleared-total');
+    const startingBalanceInput = document.getElementById('starting-balance');
+    const acctInput = document.getElementById('account-number');
+    const acctDisplay = document.getElementById('acct-display');
+    const importMergeCheckbox = document.getElementById('import-merge');
+
+    // Helpers
+    function formatMoney(value) {
+      return Number(value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+
+    // Load saved data
+    window.addEventListener('DOMContentLoaded', () => {
+      try {
+        const savedAcct = localStorage.getItem('accountNumber');
+        if (savedAcct) {
+          acctInput.value = savedAcct;
+          acctDisplay.innerText = savedAcct;
+        }
+
+        const saved = localStorage.getItem('transactions');
+        if (saved) transactions = JSON.parse(saved);
+
+        const savedBalance = localStorage.getItem('startingBalance');
+        if (savedBalance) startingBalanceInput.value = parseFloat(savedBalance);
+      } catch (err) {
+        console.error('Failed to load saved data', err);
+      }
+
+      updateBalances();
+    });
+
+    // Add transaction
+    form.addEventListener('submit', function(e) {
+      e.preventDefault();
+
+      const date = document.getElementById('date').value;
+      const type = document.getElementById('type').value;
+      const desc = document.getElementById('desc').value;
+      const amount = parseFloat(document.getElementById('amount').value) || 0;
+
+      let debit = 0;
+      let credit = 0;
+      let cleared = false;
+
+      if (type === 'check') {
+        debit = amount;
+        cleared = false; // check starts uncleared
+      } else if (type === 'withdrawal') {
+        debit = amount;
+        cleared = true; // withdrawal OTC assumed cleared immediately
+      } else if (type === 'deposit') {
+        credit = amount;
+        cleared = true; // deposits auto-cleared
+      }
+
+      transactions.push({ date, type, desc, debit, credit, cleared });
+      saveTransactions();
+      updateBalances();
+      form.reset();
+    });
+
+    // Render rows including starting balance
+    function renderTransactions() {
+      tbody.innerHTML = '';
+      let runningBalance = parseFloat(startingBalanceInput.value) || 0;
+
+      // Starting-balance row
+      const startRow = document.createElement('tr');
+      startRow.className = 'muted';
+      startRow.innerHTML = `
+        <td></td>
+        <td></td>
+        <td></td>
+        <td><strong>Starting Balance</strong></td>
+        <td></td>
+        <td></td>
+        <td></td>
+        <td><strong>$${formatMoney(runningBalance)}</strong></td>
+      `;
+      tbody.appendChild(startRow);
+
+      // Transaction rows
+      transactions.forEach((t, index) => {
+        runningBalance -= t.debit;
+        runningBalance += t.credit;
+
+        const tr = document.createElement('tr');
+        tr.className = t.cleared ? 'cleared-row' : 'uncleared-row';
+
+        // Cleared checkbox cell: checks are toggleable, others are shown checked & disabled
+        let clearedCellHtml = '';
+        if (t.type === 'check') {
+          clearedCellHtml = `<td><input type="checkbox" class="toggle-checkbox" ${t.cleared ? 'checked' : ''} onchange="toggleCleared(${index}, this.checked)"></td>`;
+        } else {
+          clearedCellHtml = `<td><input type="checkbox" class="toggle-checkbox" checked disabled></td>`;
+        }
+
+        tr.innerHTML = `${clearedCellHtml}
+          <td>${t.date}</td>
+          <td>${t.type}</td>
+          <td>${t.desc || ''}</td>
+          <td>${t.debit > 0 ? '$' + formatMoney(t.debit) : ''}</td>
+          <td>${t.credit > 0 ? '$' + formatMoney(t.credit) : ''}</td>
+          <td><button class="delete-btn" onclick="deleteTransaction(${index})">Delete</button></td>
+          <td><strong>$${formatMoney(runningBalance)}</strong></td>
+        `;
+
+        tbody.appendChild(tr);
+      });
+    }
+
+    // Update balances and uncleared list
+    function updateBalances() {
+      let startingBalance = parseFloat(startingBalanceInput.value) || 0;
+      localStorage.setItem('startingBalance', startingBalance);
+
+      let clearedDebits = 0;
+      let clearedCredits = 0;
+      let allDebits = 0;
+      let allCredits = 0;
+      let uncleared = [];
+
+      transactions.forEach(t => {
+        allDebits += t.debit;
+        allCredits += t.credit;
+        if (t.cleared) {
+          clearedDebits += t.debit;
+          clearedCredits += t.credit;
+        } else if (t.debit > 0 && t.type === 'check') {
+          // only checks can be uncleared
+          uncleared.push(t);
+        }
+      });
+
+      const checkbookBalance = startingBalance - allDebits + allCredits;
+      const passbookBalance = startingBalance - clearedDebits + clearedCredits;
+      const unclearedTotal = uncleared.reduce((sum, t) => sum + t.debit, 0);
+
+      checkbookBalanceEl.textContent = formatMoney(checkbookBalance);
+      passbookBalanceEl.textContent = formatMoney(passbookBalance);
+      unclearedTotalEl.textContent = formatMoney(unclearedTotal);
+
+      // Render uncleared table
+      unclearedTbody.innerHTML = '';
+      uncleared.forEach(t => {
+        const row = document.createElement('tr');
+        row.innerHTML = `
+          <td>${t.desc || ''}</td>
+          <td>$${formatMoney(t.debit)}</td>
+        `;
+        unclearedTbody.appendChild(row);
+      });
+
+      // Re-render transactions to update running balances
+      renderTransactions();
+    }
+
+    // Toggle cleared state for checks (called from checkbox onchange)
+    function toggleCleared(index, checked) {
+      if (typeof index !== 'number' || index < 0 || index >= transactions.length) return;
+      transactions[index].cleared = !!checked;
+      saveTransactions();
+      updateBalances();
+    }
+
+    function deleteTransaction(index) {
+      if (typeof index !== 'number' || index < 0 || index >= transactions.length) return;
+      transactions.splice(index, 1);
+      saveTransactions();
+      updateBalances();
+    }
+
+    function saveAccountNumber() {
+      const acct = (acctInput && acctInput.value) ? acctInput.value : '';
+      localStorage.setItem('accountNumber', acct);
+      if (acctDisplay) acctDisplay.innerText = acct;
+    }
+
+    function saveTransactions() {
+      try {
+        localStorage.setItem('transactions', JSON.stringify(transactions));
+      } catch (err) {
+        console.error('Failed to save transactions', err);
+      }
+    }
+
+    // ------------------ Export / Import ------------------
+    function exportData() {
+      const payload = {
+        accountNumber: acctInput ? acctInput.value : '',
+        startingBalance: parseFloat(startingBalanceInput.value) || 0,
+        transactions
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const name = (acctInput && acctInput.value) ? `checkbook_${acctInput.value}.json` : `checkbook_backup.json`;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
+
+    function handleImport(event) {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = function(e) {
+        try {
+          const data = JSON.parse(e.target.result);
+          if (!data || typeof data !== 'object') throw new Error('Invalid file');
+
+          const merge = !!importMergeCheckbox.checked;
+
+          if (!merge) {
+            transactions = Array.isArray(data.transactions) ? data.transactions : [];
+            if (data.startingBalance !== undefined) startingBalanceInput.value = data.startingBalance;
+            if (data.accountNumber !== undefined) {
+              acctInput.value = data.accountNumber;
+              acctDisplay.innerText = data.accountNumber;
+              saveAccountNumber();
+            }
+          } else {
+            // merge: append imported transactions
+            if (Array.isArray(data.transactions)) transactions = transactions.concat(data.transactions);
+            if (data.startingBalance !== undefined) startingBalanceInput.value = data.startingBalance;
+            if (data.accountNumber !== undefined && !acctInput.value) {
+              acctInput.value = data.accountNumber;
+              acctDisplay.innerText = data.accountNumber;
+              saveAccountNumber();
+            }
+          }
+
+          saveTransactions();
+          updateBalances();
+          alert('Import successful');
+        } catch (err) {
+          alert('Failed to import file: ' + err.message);
+        }
+      };
+      reader.readAsText(file);
+      // clear input so same file can be reselected later
+      event.target.value = '';
+    }
+
+    // Expose functions used inline
+    window.toggleCleared = toggleCleared;
+    window.deleteTransaction = deleteTransaction;
+    window.handleImport = handleImport;
+    window.exportData = exportData;
+    window.saveAccountNumber = saveAccountNumber;
+  </script>
+</body>
+</html>
